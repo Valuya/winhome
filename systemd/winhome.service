@@ -1,0 +1,13 @@
+[Unit]
+Description=winhome — keep windows on their favourite screen
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/winhome daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

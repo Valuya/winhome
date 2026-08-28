@@ -1,0 +1,7 @@
+{
+  "uuid": "winhome@valuya.be",
+  "name": "WinHome bridge",
+  "description": "Exposes a small D-Bus interface (be.valuya.WinHome) so the winhome CLI can list windows and monitors and move windows between monitors. Does nothing on its own.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "url": "https://github.com/Valuya/winhome"
+}
