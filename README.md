@@ -3,7 +3,8 @@
 Window homes for GNOME on Wayland. Every app gets a home screen and a spot on
 it (left half, bottom-right quarter, your own rectangle), a keyboard shortcut
 that brings it to the front or starts it, and everything snaps back into place
-when you plug or unplug a monitor.
+when you plug or unplug a monitor. Screens can get their brightness and contrast
+back too.
 
 ```
 $ winhome apply
@@ -163,6 +164,26 @@ class or title tells them apart.
 | `ignore` | `[]` | name patterns autosave must never add or touch |
 | `settle_ms` | `1500` | grace period after a hotplug before restoring |
 
+### screen_settings
+
+Brightness and contrast, in percent, that a screen name gets when its screen
+is plugged in (and when the daemon starts, i.e. at login). A field left out is
+left alone.
+
+```json
+"screen_settings": {
+  "left": { "brightness": 80, "contrast": 55 },
+  "laptop": { "brightness": 60 }
+}
+```
+
+The laptop panel goes through GNOME (no contrast there). External screens are
+set over the cable with DDC/CI, which needs `ddcutil` and access to `/dev/i2c-*`
+(Ubuntu grants it to the logged-in user). Only screens that just appeared are
+set, so a change you make by hand holds until the screen is unplugged. In the
+settings app, each screen name has a brightness and a contrast slider; moving
+one sets the connected screen right away.
+
 ## Shortcuts
 
 `winhome shortcuts` (and the settings app, on every change) writes one GNOME
@@ -205,6 +226,11 @@ depends on it.
 | `winhome capture <rule>` | record a rule's window screen and spot as home |
 | `winhome focus <rule>` | bring a rule's window to the front, or start it |
 | `winhome shortcuts` | install the config's shortcuts into GNOME |
+| `winhome screen-settings show` | brightness and contrast now, and on plug-in |
+| `winhome screen-settings save [screen…]` | keep the current values for next time |
+| `winhome screen-settings set <screen> --brightness N [--contrast N]` | choose them, and set them now |
+| `winhome screen-settings apply [screen…]` | set connected screens to their saved values |
+| `winhome screen-settings forget <screen>` | stop restoring a screen |
 | `winhome status` | is the extension loaded, is the daemon running |
 | `winhome daemon` | watch hotplugs, new windows and window moves |
 | `winhome install-extension` | write and enable the shell bridge |

@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod focus;
 pub mod glob;
 pub mod resolve;
+pub mod screen_control;
 pub mod shell;
 pub mod shortcuts;
 

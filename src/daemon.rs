@@ -12,6 +12,7 @@ use zbus::Connection;
 use crate::cache::Cache;
 use crate::config::{Config, WindowRule};
 use crate::resolve::{plan_with_claims, resolve_screens, resolved_ids, screen_name_of, Placement};
+use crate::screen_control::{self, RestoreOutcome};
 use crate::shell::Session;
 
 /// After we move windows ourselves, ignore the resulting churn.
@@ -21,6 +22,9 @@ const SELF_MOVE_QUIET: Duration = Duration::from_millis(2500);
 const LAYOUT_QUIET: Duration = Duration::from_secs(10);
 /// Coalesce bursts of hand-moves before touching the config.
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(900);
+/// DDC/CI often does not answer for a few seconds after a plug: retry.
+const SCREEN_RESTORE_RETRY: Duration = Duration::from_secs(3);
+const SCREEN_RESTORE_ATTEMPTS: u32 = 5;
 
 pub struct Report {
     pub lines: Vec<String>,
@@ -176,7 +180,13 @@ pub async fn run(
         pending_saves: IndexMap::new(),
         quiet_until: Instant::now(),
         layout_quiet_until: Instant::now(),
+        known_screen_ids: None,
+        screens_to_restore: Vec::new(),
+        restore_at: None,
+        restore_attempts: 0,
     };
+
+    state.note_screens(&session).await;
 
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -207,6 +217,13 @@ struct State {
     pending_saves: IndexMap<String, ()>,
     quiet_until: Instant,
     layout_quiet_until: Instant,
+    /// Screens seen at the last full apply; `None` until the first one, so
+    /// that starting the daemon (logging in) restores every screen once.
+    known_screen_ids: Option<Vec<String>>,
+    /// Newly connected screens whose brightness and contrast are still due.
+    screens_to_restore: Vec<String>,
+    restore_at: Option<Instant>,
+    restore_attempts: u32,
 }
 
 impl State {
@@ -257,6 +274,13 @@ impl State {
             }
         }
 
+        if matches!(self.restore_at, Some(t) if now >= t) {
+            self.restore_at = None;
+            if let Err(e) = self.do_restore_screens(session).await {
+                eprintln!("winhome: restoring screen settings failed: {e:#}");
+            }
+        }
+
         if matches!(self.save_at, Some(t) if now >= t) {
             self.save_at = None;
             let ids: Vec<String> = self.pending_saves.keys().cloned().collect();
@@ -272,7 +296,11 @@ impl State {
         let cfg = Config::load(&self.config_path)?;
         let mut cache = Cache::load_or_default(&self.cache_path);
         let new_window_ids = std::mem::take(&mut self.new_window_ids);
-        let scope = if std::mem::take(&mut self.apply_all) {
+        let full = std::mem::take(&mut self.apply_all);
+        if full || self.known_screen_ids.is_none() {
+            self.note_screens(session).await;
+        }
+        let scope = if full {
             ApplyScope::All
         } else {
             ApplyScope::Only(&new_window_ids)
@@ -284,6 +312,59 @@ impl State {
         }
         for line in report.lines {
             println!("{line}");
+        }
+        Ok(())
+    }
+
+    /// Queue brightness and contrast for screens that were not there before.
+    async fn note_screens(&mut self, session: &Session) {
+        let Ok(screens) = session.screens_without_indices().await else {
+            return;
+        };
+        let ids: Vec<String> = screens.iter().map(|s| s.id.clone()).collect();
+        let new: Vec<String> = match &self.known_screen_ids {
+            None => ids.clone(),
+            Some(known) => ids.iter().filter(|id| !known.contains(id)).cloned().collect(),
+        };
+        self.screens_to_restore.retain(|id| ids.contains(id));
+        for id in new {
+            if !self.screens_to_restore.contains(&id) {
+                self.screens_to_restore.push(id);
+            }
+        }
+        self.known_screen_ids = Some(ids);
+        if !self.screens_to_restore.is_empty() {
+            self.restore_attempts = 0;
+            self.restore_at = Some(Instant::now());
+        }
+    }
+
+    async fn do_restore_screens(&mut self, session: &Session) -> Result<()> {
+        let cfg = Config::load(&self.config_path)?;
+        if cfg.screen_settings.is_empty() {
+            self.screens_to_restore.clear();
+            return Ok(());
+        }
+        let cache = Cache::load_or_default(&self.cache_path);
+        let screens = session.screens_without_indices().await?;
+        let map = resolve_screens(&cfg, &screens, &cache);
+        let outcomes =
+            screen_control::restore(session, &cfg, &screens, &map, &self.screens_to_restore).await;
+        self.restore_attempts += 1;
+        let last_try = self.restore_attempts >= SCREEN_RESTORE_ATTEMPTS;
+        let mut retry = Vec::new();
+        for (id, outcome) in outcomes {
+            match outcome {
+                RestoreOutcome::Done(line) => println!("screen settings: {line}"),
+                RestoreOutcome::NotReady(line) | RestoreOutcome::Failed(line) if last_try => {
+                    eprintln!("winhome: gave up on screen settings: {line}")
+                }
+                RestoreOutcome::NotReady(_) | RestoreOutcome::Failed(_) => retry.push(id),
+            }
+        }
+        self.screens_to_restore = retry;
+        if !self.screens_to_restore.is_empty() {
+            self.restore_at = Some(Instant::now() + SCREEN_RESTORE_RETRY);
         }
         Ok(())
     }

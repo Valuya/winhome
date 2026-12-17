@@ -44,6 +44,11 @@ pub trait DisplayConfig {
         HashMap<String, OwnedValue>,
     )>;
 
+    fn set_backlight(&self, serial: u32, connector: &str, value: i32) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn backlight(&self) -> zbus::Result<(u32, Vec<HashMap<String, OwnedValue>>)>;
+
     #[zbus(signal)]
     fn monitors_changed(&self) -> zbus::Result<()>;
 }

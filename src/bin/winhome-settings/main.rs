@@ -13,6 +13,7 @@ mod rule_row;
 mod runtime;
 mod scene;
 mod screen_layout;
+mod screen_settings_rows;
 mod screens_page;
 mod service;
 mod shortcut_dialog;
