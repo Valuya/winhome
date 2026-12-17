@@ -15,6 +15,10 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const OBJECT_PATH = '/be/valuya/WinHome';
 
+/* Bumped whenever the D-Bus interface grows, so the CLI can tell an old
+ * bridge (still loaded until the next login) from a current one. */
+const BRIDGE_VERSION = 2;
+
 const IFACE = `
 <node>
   <interface name="be.valuya.WinHome">
@@ -24,9 +28,25 @@ const IFACE = `
     <method name="ListMonitors">
       <arg type="s" direction="out" name="json"/>
     </method>
+    <method name="BridgeVersion">
+      <arg type="u" direction="out" name="version"/>
+    </method>
     <method name="MoveWindow">
       <arg type="s" direction="in" name="id"/>
       <arg type="i" direction="in" name="monitor"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="PlaceWindow">
+      <arg type="s" direction="in" name="id"/>
+      <arg type="i" direction="in" name="monitor"/>
+      <arg type="d" direction="in" name="x"/>
+      <arg type="d" direction="in" name="y"/>
+      <arg type="d" direction="in" name="width"/>
+      <arg type="d" direction="in" name="height"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="ActivateWindow">
+      <arg type="s" direction="in" name="id"/>
       <arg type="b" direction="out" name="ok"/>
     </method>
     <signal name="WindowChanged">
@@ -42,6 +62,8 @@ const IFACE = `
  * during this window is the compositor's doing, not the user's. */
 const LAYOUT_SETTLE_MS = 6000;
 const MOVE_DEBOUNCE_MS = 350;
+/* Time for a client to answer a resize before we check what it accepted. */
+const SETTLE_MS = 250;
 
 function now() {
     return GLib.get_monotonic_time() / 1000;
@@ -137,7 +159,120 @@ export default class WinHomeExtension extends Extension {
         return true;
     }
 
+    BridgeVersion() {
+        return BRIDGE_VERSION;
+    }
+
+    /* Put a window on a monitor at a rectangle given as fractions of that
+     * monitor's work area (panel and dock excluded). A full rectangle means
+     * "maximize". The caller decides the rectangle; this only applies it. */
+    PlaceWindow(id, monitor, x, y, width, height) {
+        const win = this._findWindow(id);
+        if (!win || win.is_fullscreen())
+            return false;
+        if (monitor < 0 || monitor >= Main.layoutManager.monitors.length)
+            return false;
+        if (![x, y, width, height].every(Number.isFinite) ||
+            width <= 0 || height <= 0 || x < 0 || y < 0 ||
+            x + width > 1.0001 || y + height > 1.0001)
+            return false;
+
+        if (win.minimized)
+            win.unminimize();
+
+        const full = x <= 0.0001 && y <= 0.0001 && width >= 0.9999 && height >= 0.9999;
+        if (full) {
+            if (win.get_monitor() !== monitor)
+                win.move_to_monitor(monitor);
+            this._maximize(win, Meta.MaximizeFlags.BOTH);
+            this._remember(id, monitor);
+            return true;
+        }
+
+        if (this._maximizeFlags(win))
+            this._unmaximize(win);
+        // Mutter keeps a plain move_resize on the window's current monitor;
+        // hand it over to the target monitor first.
+        if (win.get_monitor() !== monitor)
+            win.move_to_monitor(monitor);
+
+        const area = win.get_work_area_for_monitor(monitor);
+        const rect = {
+            x: Math.round(area.x + x * area.width),
+            y: Math.round(area.y + y * area.height),
+            width: Math.round(width * area.width),
+            height: Math.round(height * area.height),
+        };
+        // Unmaximizing animates the old size back; apply ours once that is done.
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            try {
+                if (this._findWindow(id) === win)
+                    win.move_resize_frame(true, rect.x, rect.y, rect.width, rect.height);
+            } catch (e) {
+                logError(e, 'winhome: placing a window');
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+        // Apps with a minimum size refuse part of the resize, and Mutter then
+        // drops the position too. Once the size has settled, line the window
+        // up against the edges the rectangle touches, at whatever size it took.
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTLE_MS, () => {
+            try {
+                if (this._findWindow(id) === win)
+                    this._alignTo(win, area, rect);
+            } catch (e) {
+                logError(e, 'winhome: aligning a window');
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+        this._remember(id, monitor);
+        return true;
+    }
+
+    ActivateWindow(id) {
+        const win = this._findWindow(id);
+        if (!win)
+            return false;
+        Main.activateWindow(win);
+        return true;
+    }
+
     /* --------------------------------------------------------------- helpers */
+
+    _findWindow(id) {
+        return this._allWindows().find(w => String(w.get_id()) === id) ?? null;
+    }
+
+    _alignTo(win, area, rect) {
+        const actual = win.get_frame_rect();
+        const EDGE = 2;
+        const touchesRight = rect.x + rect.width >= area.x + area.width - EDGE;
+        const touchesBottom = rect.y + rect.height >= area.y + area.height - EDGE;
+        const touchesLeft = rect.x <= area.x + EDGE;
+        const touchesTop = rect.y <= area.y + EDGE;
+
+        let x = touchesRight && !touchesLeft ? rect.x + rect.width - actual.width : rect.x;
+        let y = touchesBottom && !touchesTop ? rect.y + rect.height - actual.height : rect.y;
+        x = Math.max(area.x, Math.min(x, area.x + area.width - actual.width));
+        y = Math.max(area.y, Math.min(y, area.y + area.height - actual.height));
+        if (x !== actual.x || y !== actual.y)
+            win.move_frame(true, x, y);
+    }
+
+    _remember(id, monitor) {
+        const entry = this._tracked.get(id);
+        if (entry)
+            entry.monitor = monitor;
+    }
+
+    _unmaximize(w) {
+        if (typeof w.set_unmaximize_flags === 'function') {
+            w.set_unmaximize_flags(Meta.MaximizeFlags.BOTH);
+            w.unmaximize();
+        } else {
+            w.unmaximize(Meta.MaximizeFlags.BOTH);
+        }
+    }
 
     /* Mutter 18 replaced get_maximized()/maximize(flags) with
      * is_maximized()/set_maximize_flags(); support both. */
@@ -184,6 +319,8 @@ export default class WinHomeExtension extends Extension {
             maximized: this._maximizeFlags(w) !== 0,
             fullscreen: w.is_fullscreen(),
             minimized: w.minimized,
+            focused: w.has_focus(),
+            user_time: w.get_user_time(),
             x: rect.x, y: rect.y, width: rect.width, height: rect.height,
         };
     }
@@ -192,9 +329,13 @@ export default class WinHomeExtension extends Extension {
         const primary = Main.layoutManager.primaryIndex;
         return Main.layoutManager.monitors.map((m, i) => {
             const index = m.index ?? i;
+            const area = Main.layoutManager.getWorkAreaForMonitor(index);
             return {
                 index,
                 x: m.x, y: m.y, width: m.width, height: m.height,
+                work_area: area
+                    ? {x: area.x, y: area.y, width: area.width, height: area.height}
+                    : null,
                 scale: m.geometry_scale ?? 1,
                 primary: index === primary,
                 connector: this._connectorFor(index),

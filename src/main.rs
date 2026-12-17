@@ -1,24 +1,16 @@
-mod cache;
-mod config;
-mod daemon;
-mod glob;
-mod resolve;
-mod shell;
-
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
 use std::path::PathBuf;
 use zbus::Connection;
 
-use cache::Cache;
-use config::{Aliases, Config, Match, WindowRule};
-use resolve::{plan, resolve_screens, resolved_ids, screen_name_of, Placement};
-use shell::{Screen, Session, ShellWindow};
-
-const EXTENSION_UUID: &str = "winhome@valuya.be";
-const EXTENSION_JS: &str = include_str!("../extension/winhome@valuya.be/extension.js");
-const EXTENSION_METADATA: &str = include_str!("../extension/winhome@valuya.be/metadata.json");
+use winhome::cache::Cache;
+use winhome::config;
+use winhome::config::{Aliases, Config, WindowRule};
+use winhome::focus::FocusOutcome;
+use winhome::resolve::{plan, resolve_screens, resolved_ids, screen_name_of, Placement};
+use winhome::shell::{Screen, Session};
+use winhome::{daemon, new_rule_identity, EXTENSION_UUID};
 
 #[derive(Parser)]
 #[command(
@@ -78,6 +70,19 @@ enum Command {
         #[arg(long)]
         no_place_new: bool,
     },
+    /// Bring a rule's window to the front, or start the app if it has none
+    Focus {
+        /// Rule name, as in the "window" field
+        rule: String,
+    },
+    /// Record where a rule's window is now (screen and spot) as its home
+    Capture {
+        rule: String,
+    },
+    /// Install the keyboard shortcuts from the config into GNOME
+    Shortcuts,
+    /// Show whether the shell extension and the daemon are running
+    Status,
     /// Install and enable the GNOME Shell bridge extension
     InstallExtension {
         /// Write the files but do not enable the extension
@@ -108,6 +113,10 @@ async fn main() -> Result<()> {
         Command::Screens { json } => cmd_screens(&paths, json).await,
         Command::Windows { json } => cmd_windows(&paths, json).await,
         Command::Apply { dry_run } => cmd_apply(&paths, dry_run).await,
+        Command::Focus { rule } => cmd_focus(&paths, &rule).await,
+        Command::Capture { rule } => cmd_capture(&paths, &rule).await,
+        Command::Shortcuts => cmd_shortcuts(&paths),
+        Command::Status => cmd_status().await,
         Command::Save { add_new, dry_run } => cmd_save(&paths, add_new, dry_run).await,
         Command::Daemon {
             no_autosave,
@@ -166,10 +175,8 @@ async fn cmd_init(paths: &Paths, force: bool) -> Result<()> {
         seen.push(name.clone());
         cfg.windows.push(WindowRule {
             window: name,
-            screen,
-            matcher: None,
-            disabled: false,
-            extra: Default::default(),
+            screen: Some(screen),
+            ..Default::default()
         });
     }
 
@@ -337,12 +344,13 @@ async fn cmd_save(paths: &Paths, add_new: bool, dry_run: bool) -> Result<()> {
                     continue;
                 }
                 claimed_rules.insert(i, current.clone());
-                if rule.screen != current {
+                if rule.screen.is_some() && rule.screen.as_deref() != Some(current.as_str()) {
                     changes.push(format!(
                         "  ~ {} : {} -> {current}",
-                        rule.window, rule.screen
+                        rule.window,
+                        rule.screen.as_deref().unwrap_or_default()
                     ));
-                    cfg.windows[i].screen = current;
+                    cfg.windows[i].screen = Some(current);
                 }
             }
             None if add_new => {
@@ -350,10 +358,9 @@ async fn cmd_save(paths: &Paths, add_new: bool, dry_run: bool) -> Result<()> {
                 changes.push(format!("  + {name} -> {current}"));
                 cfg.windows.push(WindowRule {
                     window: name,
-                    screen: current,
+                    screen: Some(current),
                     matcher,
-                    disabled: false,
-                    extra: Default::default(),
+                    ..Default::default()
                 });
             }
             None => {}
@@ -376,32 +383,6 @@ async fn cmd_save(paths: &Paths, add_new: bool, dry_run: bool) -> Result<()> {
         println!("saved to {}", paths.config.display());
     }
     Ok(())
-}
-
-/// Pick a human name for a window that has no rule yet, disambiguating with an
-/// explicit matcher only when the obvious name is already taken.
-pub fn new_rule_identity(cfg: &Config, w: &ShellWindow) -> (String, Option<Match>) {
-    let base = w.friendly_name();
-    let taken = cfg
-        .windows
-        .iter()
-        .any(|r| r.window.eq_ignore_ascii_case(&base));
-    if !taken {
-        return (base, None);
-    }
-
-    let title = w.short_title();
-    let name = if title.is_empty() {
-        format!("{base} ({})", w.id)
-    } else {
-        format!("{base} · {title}")
-    };
-    let matcher = Match {
-        class: (!w.wm_class.is_empty()).then(|| w.wm_class.clone()),
-        title: (!w.title.is_empty()).then(|| w.title.clone()),
-        ..Default::default()
-    };
-    (name, Some(matcher))
 }
 
 fn suggest_screen_names(screens: &[Screen]) -> Vec<String> {
@@ -430,24 +411,12 @@ fn suggest_screen_names(screens: &[Screen]) -> Vec<String> {
 // ------------------------------------------------------------------- plumbing
 
 fn install_extension(no_enable: bool) -> Result<()> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let dir = PathBuf::from(home)
-        .join(".local/share/gnome-shell/extensions")
-        .join(EXTENSION_UUID);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    std::fs::write(dir.join("extension.js"), EXTENSION_JS)?;
-    std::fs::write(dir.join("metadata.json"), EXTENSION_METADATA)?;
-    println!("installed {}", dir.display());
-
-    if no_enable {
-        return Ok(());
-    }
-    let status = std::process::Command::new("gnome-extensions")
-        .args(["enable", EXTENSION_UUID])
-        .status();
-    match status {
-        Ok(s) if s.success() => println!("enabled {EXTENSION_UUID}"),
-        _ => println!(
+    let installed = winhome::install_extension(!no_enable)?;
+    println!("installed {}", installed.directory.display());
+    match installed.enabled {
+        None => return Ok(()),
+        Some(true) => println!("enabled {EXTENSION_UUID}"),
+        Some(false) => println!(
             "could not enable automatically; run: gnome-extensions enable {EXTENSION_UUID}"
         ),
     }
@@ -481,4 +450,75 @@ fn print_table<const N: usize>(rows: &[[String; N]]) {
         }
         println!("{}", line.trim_end());
     }
+}
+
+// ------------------------------------------------------------ newer commands
+
+async fn cmd_focus(paths: &Paths, rule_name: &str) -> Result<()> {
+    let connection = Connection::session().await?;
+    let session = Session::connect(&connection).await?;
+    let config = Config::load(&paths.config)?;
+    let mut cache = Cache::load_or_default(&paths.cache);
+    let outcome = winhome::focus::focus(&session, &config, &mut cache, rule_name).await;
+    cache.save(&paths.cache)?;
+    match outcome? {
+        FocusOutcome::Focused { title } => println!("focused {title}"),
+        FocusOutcome::Launched { command, title } => match title {
+            Some(title) => println!("started {command}: {title}"),
+            None => println!("started {command} (no window seen yet)"),
+        },
+    }
+    Ok(())
+}
+
+async fn cmd_capture(paths: &Paths, rule_name: &str) -> Result<()> {
+    let connection = Connection::session().await?;
+    let session = Session::connect(&connection).await?;
+    let mut config = Config::load(&paths.config)?;
+    let cache = Cache::load_or_default(&paths.cache);
+    let captured = winhome::capture::capture(&session, &mut config, &cache, rule_name).await?;
+    config.save(&paths.config)?;
+    println!(
+        "{rule_name}: {} · {}",
+        captured.screen.as_deref().unwrap_or("(unnamed screen)"),
+        captured
+            .place
+            .map(|place| place.label())
+            .unwrap_or_else(|| "(spot unknown)".into())
+    );
+    Ok(())
+}
+
+fn cmd_shortcuts(paths: &Paths) -> Result<()> {
+    let config = Config::load(&paths.config)?;
+    let installed = winhome::shortcuts::sync(&config)?;
+    if installed.is_empty() {
+        println!("no shortcuts in the config; winhome's GNOME shortcuts cleared");
+    }
+    for shortcut in installed {
+        println!("{}  ->  winhome focus \"{}\"", shortcut.binding, shortcut.rule);
+    }
+    Ok(())
+}
+
+async fn cmd_status() -> Result<()> {
+    let connection = Connection::session().await?;
+    let session = Session::connect(&connection).await?;
+    match session.bridge_version().await {
+        Ok(version) if version >= winhome::WANTED_BRIDGE_VERSION => {
+            println!("extension: loaded, version {version}")
+        }
+        Ok(version) => println!(
+            "extension: loaded version {version} is older than {}; log out and back in",
+            winhome::WANTED_BRIDGE_VERSION
+        ),
+        Err(_) => println!("extension: not loaded (install it, then log out and back in)"),
+    }
+    let daemon = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "winhome.service"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    println!("daemon: {daemon}");
+    Ok(())
 }

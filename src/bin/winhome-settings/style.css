@@ -1,0 +1,52 @@
+/* winhome-settings: small touches on top of libadwaita. */
+
+.preset-button {
+  padding: 5px 6px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.preset-button:checked {
+  background-color: alpha(var(--accent-bg-color), 0.18);
+}
+
+.screen-name-tag {
+  background-color: alpha(var(--accent-bg-color), 0.16);
+  color: var(--accent-color);
+  border-radius: 999px;
+  padding: 3px 12px;
+  font-weight: bold;
+}
+
+.shortcut-capture {
+  font-size: 1.25em;
+  min-height: 40px;
+}
+
+.screen-layout-frame {
+  border-radius: 12px;
+}
+
+.rule-disabled image.lowres-icon {
+  opacity: 0.45;
+}
+
+.add-app-list {
+  background: none;
+}
+
+.add-app-list > row {
+  border-radius: 8px;
+}
+
+/* A closed expander nested in an open one: neutral, pointing sideways. */
+row.expander row.expander.matching-expander:not(:checked) image.expander-row-arrow {
+  color: inherit;
+  opacity: var(--dim-opacity);
+  -gtk-icon-transform: rotate(0.5turn);
+}
+
+.install-command .subtitle {
+  font-family: monospace;
+  font-size: 0.85em;
+}
