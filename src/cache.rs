@@ -40,6 +40,10 @@ pub struct Cache {
     /// layout signature -> screen name -> stable screen id
     #[serde(default)]
     pub layouts: IndexMap<String, IndexMap<String, String>>,
+    /// rule name -> ids of windows `winhome focus` started for it. Window ids
+    /// only live for a session; stale ones are dropped when seen.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub launched: IndexMap<String, Vec<String>>,
 }
 
 pub fn now() -> u64 {
@@ -106,5 +110,23 @@ impl Cache {
 
     pub fn remembered_layout(&self, screens: &[Screen]) -> Option<&IndexMap<String, String>> {
         self.layouts.get(&layout_signature(screens))
+    }
+}
+
+impl Cache {
+    /// Forget launched-window ids that no longer exist.
+    pub fn prune_launched(&mut self, live_window_ids: &[String]) {
+        for window_ids in self.launched.values_mut() {
+            window_ids.retain(|window_id| live_window_ids.contains(window_id));
+        }
+        self.launched.retain(|_, window_ids| !window_ids.is_empty());
+    }
+
+    pub fn claim(&mut self, rule_name: &str, window_id: &str) {
+        for window_ids in self.launched.values_mut() {
+            window_ids.retain(|existing| existing != window_id);
+        }
+        let window_ids = self.launched.entry(rule_name.to_string()).or_default();
+        window_ids.push(window_id.to_string());
     }
 }

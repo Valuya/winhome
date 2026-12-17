@@ -11,7 +11,7 @@ use zbus::Connection;
 
 use crate::cache::Cache;
 use crate::config::{Config, WindowRule};
-use crate::resolve::{plan, resolve_screens, resolved_ids, screen_name_of, Placement};
+use crate::resolve::{plan_with_claims, resolve_screens, resolved_ids, screen_name_of, Placement};
 use crate::shell::Session;
 
 /// After we move windows ourselves, ignore the resulting churn.
@@ -27,34 +27,73 @@ pub struct Report {
     pub moved: usize,
 }
 
+/// Which windows an apply may touch.
+pub enum ApplyScope<'a> {
+    /// Every window: after a screen change, or when asked to.
+    All,
+    /// Only these windows, e.g. ones that just opened. Others keep whatever
+    /// spot the user gave them since.
+    Only(&'a [String]),
+}
+
 pub async fn apply_once(
     session: &Session,
     cfg: &Config,
     cache: &mut Cache,
     dry_run: bool,
 ) -> Result<Report> {
+    apply_scoped(session, cfg, cache, dry_run, ApplyScope::All).await
+}
+
+pub async fn apply_scoped(
+    session: &Session,
+    cfg: &Config,
+    cache: &mut Cache,
+    dry_run: bool,
+    scope: ApplyScope<'_>,
+) -> Result<Report> {
     let screens = session.screens().await?;
     let windows = session.windows().await?;
     let map = resolve_screens(cfg, &screens, cache);
     cache.remember(&screens, &resolved_ids(&screens, &map));
+    let live_window_ids: Vec<String> = windows.iter().map(|window| window.id.clone()).collect();
+    cache.prune_launched(&live_window_ids);
 
     let mut lines = Vec::new();
     let mut moved = 0;
     let mut missing: Vec<String> = Vec::new();
 
-    for w in windows.iter().filter(|w| w.is_placeable()) {
-        match plan(cfg, w, &screens, &map) {
+    let in_scope = |window_id: &String| match scope {
+        ApplyScope::All => true,
+        ApplyScope::Only(window_ids) => window_ids.contains(window_id),
+    };
+
+    for w in windows.iter().filter(|w| w.is_placeable() && in_scope(&w.id)) {
+        match plan_with_claims(cfg, w, &screens, &map, &cache.launched) {
             Placement::Move {
                 rule,
                 screen,
                 monitor,
+                place,
+                changes_screen,
             } => {
                 let from = screen_name_of(w.monitor, &screens, &map)
                     .unwrap_or_else(|| format!("monitor {}", w.monitor));
+                let what = match (changes_screen, &place) {
+                    (true, Some(_)) => format!("{from} -> {screen}, placed"),
+                    (true, None) => format!("{from} -> {screen}"),
+                    (false, _) => format!("placed on {screen}"),
+                };
                 if dry_run {
-                    lines.push(format!("would move {rule}: {from} -> {screen}"));
-                } else if session.move_window(&w.id, monitor).await? {
-                    lines.push(format!("moved {rule}: {from} -> {screen}"));
+                    lines.push(format!("would move {rule}: {what}"));
+                    continue;
+                }
+                let done = match &place {
+                    Some(rect) => session.place_window(&w.id, monitor, rect).await?,
+                    None => session.move_window(&w.id, monitor).await?,
+                };
+                if done {
+                    lines.push(format!("moved {rule}: {what}"));
                     moved += 1;
                 } else {
                     lines.push(format!("could not move {rule} to {screen}"));
@@ -131,6 +170,8 @@ pub async fn run(
         no_autosave,
         no_place_new,
         apply_at: None,
+        apply_all: false,
+        new_window_ids: Vec::new(),
         save_at: None,
         pending_saves: IndexMap::new(),
         quiet_until: Instant::now(),
@@ -158,6 +199,9 @@ struct State {
     no_autosave: bool,
     no_place_new: bool,
     apply_at: Option<Instant>,
+    /// A screen change asked for a full apply; otherwise only new windows.
+    apply_all: bool,
+    new_window_ids: Vec<String>,
     save_at: Option<Instant>,
     /// window id -> why it is queued
     pending_saves: IndexMap<String, ()>,
@@ -179,11 +223,17 @@ impl State {
                 self.layout_quiet_until = now + LAYOUT_QUIET;
                 self.pending_saves.clear();
                 self.save_at = None;
+                self.apply_all = true;
                 self.apply_at = Some(now + self.settle());
             }
             Event::Window { id, reason } => match reason.as_str() {
                 "new" if !self.no_place_new => {
-                    self.apply_at = Some(now + Duration::from_millis(400));
+                    if !self.new_window_ids.contains(&id) {
+                        self.new_window_ids.push(id);
+                    }
+                    if self.apply_at.is_none() {
+                        self.apply_at = Some(now + Duration::from_millis(400));
+                    }
                 }
                 "user" => {
                     if self.no_autosave || now < self.quiet_until || now < self.layout_quiet_until {
@@ -221,7 +271,13 @@ impl State {
     async fn do_apply(&mut self, session: &Session) -> Result<()> {
         let cfg = Config::load(&self.config_path)?;
         let mut cache = Cache::load_or_default(&self.cache_path);
-        let report = apply_once(session, &cfg, &mut cache, false).await?;
+        let new_window_ids = std::mem::take(&mut self.new_window_ids);
+        let scope = if std::mem::take(&mut self.apply_all) {
+            ApplyScope::All
+        } else {
+            ApplyScope::Only(&new_window_ids)
+        };
+        let report = apply_scoped(session, &cfg, &mut cache, false, scope).await?;
         cache.save(&self.cache_path)?;
         if report.moved > 0 {
             self.quiet_until = Instant::now() + SELF_MOVE_QUIET;
@@ -251,11 +307,14 @@ impl State {
                 continue;
             };
 
-            match cfg.rule_for(w) {
+            match cfg.rule_for_with_claims(w, &cache.launched) {
+                // A rule without a home screen stays that way: dragging the
+                // window around is not a request to pin it.
+                Some((_, rule)) if rule.screen.is_none() => {}
                 Some((i, rule)) => {
-                    if rule.screen != current {
+                    if rule.screen.as_deref() != Some(current.as_str()) {
                         println!("learned {} -> {current}", rule.window);
-                        cfg.windows[i].screen = current;
+                        cfg.windows[i].screen = Some(current);
                         dirty = true;
                     }
                 }
@@ -264,10 +323,9 @@ impl State {
                     println!("learned {name} -> {current}");
                     cfg.windows.push(WindowRule {
                         window: name,
-                        screen: current,
+                        screen: Some(current),
                         matcher,
-                        disabled: false,
-                        extra: Default::default(),
+                        ..Default::default()
                     });
                     dirty = true;
                 }

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=WinHome
+GenericName=Window Homes
+Comment=Send every app back to its screen and spot when monitors change
+Exec=winhome-settings
+Icon=preferences-desktop-display-symbolic
+Terminal=false
+Categories=GTK;GNOME;Settings;DesktopSettings;
+Keywords=window;monitor;screen;placement;layout;shortcut;
+StartupNotify=true
+DBusActivatable=false

@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use zbus::{proxy, Connection};
 use zvariant::OwnedValue;
 
+use crate::config::FractionRect;
+
 // ---------------------------------------------------------------- D-Bus proxies
 
 type MonitorSpec = (String, String, String, String); // connector, vendor, product, serial
@@ -55,6 +57,18 @@ pub trait WinHomeBridge {
     fn list_windows(&self) -> zbus::Result<String>;
     fn list_monitors(&self) -> zbus::Result<String>;
     fn move_window(&self, id: &str, monitor: i32) -> zbus::Result<bool>;
+    fn bridge_version(&self) -> zbus::Result<u32>;
+    #[allow(clippy::too_many_arguments)]
+    fn place_window(
+        &self,
+        id: &str,
+        monitor: i32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> zbus::Result<bool>;
+    fn activate_window(&self, id: &str) -> zbus::Result<bool>;
 
     #[zbus(signal)]
     fn window_changed(&self, id: String, monitor: i32, reason: String) -> zbus::Result<()>;
@@ -80,6 +94,12 @@ pub struct ShellWindow {
     pub maximized: bool,
     pub fullscreen: bool,
     pub minimized: bool,
+    pub focused: bool,
+    pub user_time: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 impl ShellWindow {
@@ -109,6 +129,15 @@ impl ShellWindow {
         format!("window {}", self.id)
     }
 
+    pub fn frame(&self) -> PixelRect {
+        PixelRect {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
     pub fn short_title(&self) -> String {
         let t = self.title.trim();
         if t.chars().count() <= 40 {
@@ -131,6 +160,30 @@ pub struct ShellMonitor {
     pub scale: f64,
     pub primary: bool,
     pub connector: Option<String>,
+    pub work_area: Option<PixelRect>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl PixelRect {
+    /// Where `inner` sits inside this rectangle, as fractions, clamped to it.
+    pub fn fraction_of(&self, inner: &PixelRect) -> Option<FractionRect> {
+        if self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+        let clamp = |value: f64| value.clamp(0.0, 1.0);
+        let x = clamp(f64::from(inner.x - self.x) / f64::from(self.width));
+        let y = clamp(f64::from(inner.y - self.y) / f64::from(self.height));
+        let width = clamp(f64::from(inner.width) / f64::from(self.width)).min(1.0 - x);
+        let height = clamp(f64::from(inner.height) / f64::from(self.height)).min(1.0 - y);
+        Some(FractionRect { x, y, width, height })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +202,11 @@ pub struct Screen {
     pub primary: bool,
     /// Mutter's monitor index, i.e. what `MoveWindow` expects.
     pub monitor_index: Option<i32>,
+    /// The usable part of the screen, in global coordinates; known once the
+    /// screen is joined to the shell's monitor list.
+    pub work_area: Option<PixelRect>,
+    pub width: i32,
+    pub height: i32,
 }
 
 impl Screen {
@@ -219,12 +277,46 @@ impl Session {
             .map_err(bridge_error)
     }
 
+    pub async fn bridge_version(&self) -> Result<u32> {
+        // A bridge from before versioning answers UnknownMethod: that is v1.
+        match self.bridge.bridge_version().await {
+            Ok(version) => Ok(version),
+            Err(zbus::Error::MethodError(name, _, _)) if name.as_str().ends_with("UnknownMethod") => Ok(1),
+            Err(error) => Err(bridge_error(error)),
+        }
+    }
+
+    pub async fn place_window(&self, id: &str, monitor: i32, rect: &FractionRect) -> Result<bool> {
+        self.require_bridge(2).await?;
+        self.bridge
+            .place_window(id, monitor, rect.x, rect.y, rect.width, rect.height)
+            .await
+            .map_err(bridge_error)
+    }
+
+    pub async fn activate_window(&self, id: &str) -> Result<bool> {
+        self.require_bridge(2).await?;
+        self.bridge.activate_window(id).await.map_err(bridge_error)
+    }
+
+    async fn require_bridge(&self, wanted: u32) -> Result<()> {
+        let loaded = self.bridge_version().await?;
+        if loaded < wanted {
+            return Err(anyhow!(
+                "the loaded winhome extension is version {loaded}, this needs {wanted}.\n       \
+                 It is installed on disk; log out and back in to load it."
+            ));
+        }
+        Ok(())
+    }
+
     /// Screens with EDID identity from Mutter, joined to the shell's monitor
     /// indices so we know which index to hand to `MoveWindow`.
     pub async fn screens(&self) -> Result<Vec<Screen>> {
         let mut screens = self.screens_without_indices().await?;
         if let Ok(monitors) = self.shell_monitors().await {
             join_monitor_indices(&mut screens, &monitors);
+            fill_geometry(&mut screens, &monitors);
         }
         Ok(screens)
     }
@@ -267,6 +359,9 @@ impl Session {
                     scale: *scale,
                     primary: *primary,
                     monitor_index: None,
+                    work_area: None,
+                    width: 0,
+                    height: 0,
                 });
             }
         }
@@ -331,6 +426,25 @@ pub fn join_monitor_indices(screens: &mut [Screen], monitors: &[ShellMonitor]) {
     if missing == 1 && unclaimed.len() == 1 {
         if let Some(s) = screens.iter_mut().find(|s| s.monitor_index.is_none()) {
             s.monitor_index = Some(unclaimed[0]);
+        }
+    }
+}
+
+/// Copy the shell's view of each joined screen (size, usable area) onto it.
+fn fill_geometry(screens: &mut [Screen], monitors: &[ShellMonitor]) {
+    for screen in screens.iter_mut() {
+        let Some(index) = screen.monitor_index else {
+            continue;
+        };
+        if let Some(monitor) = monitors.iter().find(|monitor| monitor.index == index) {
+            screen.width = monitor.width;
+            screen.height = monitor.height;
+            screen.work_area = monitor.work_area.or(Some(PixelRect {
+                x: monitor.x,
+                y: monitor.y,
+                width: monitor.width,
+                height: monitor.height,
+            }));
         }
     }
 }
