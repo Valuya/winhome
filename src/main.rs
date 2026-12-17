@@ -81,6 +81,9 @@ enum Command {
     },
     /// Install the keyboard shortcuts from the config into GNOME
     Shortcuts,
+    /// Brightness and contrast restored when a screen is plugged in
+    #[command(subcommand)]
+    ScreenSettings(ScreenSettingsCommand),
     /// Show whether the shell extension and the daemon are running
     Status,
     /// Install and enable the GNOME Shell bridge extension
@@ -116,6 +119,7 @@ async fn main() -> Result<()> {
         Command::Focus { rule } => cmd_focus(&paths, &rule).await,
         Command::Capture { rule } => cmd_capture(&paths, &rule).await,
         Command::Shortcuts => cmd_shortcuts(&paths),
+        Command::ScreenSettings(sub) => cmd_screen_settings(&paths, sub).await,
         Command::Status => cmd_status().await,
         Command::Save { add_new, dry_run } => cmd_save(&paths, add_new, dry_run).await,
         Command::Daemon {
@@ -520,5 +524,164 @@ async fn cmd_status() -> Result<()> {
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
     println!("daemon: {daemon}");
+    Ok(())
+}
+
+#[derive(Subcommand)]
+enum ScreenSettingsCommand {
+    /// Show what each connected screen is set to now and what it gets on plug-in
+    Show,
+    /// Keep the current brightness (and contrast) of these screens for next time
+    Save {
+        /// Screen names from the config; all connected named screens if none
+        screens: Vec<String>,
+    },
+    /// Choose what a screen is set to when plugged in, and set it now
+    Set {
+        screen: String,
+        /// Percent, 0 to 100
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        brightness: Option<u8>,
+        /// Percent, 0 to 100 (external screens only)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        contrast: Option<u8>,
+    },
+    /// Set connected screens to their saved settings now
+    Apply {
+        /// Screen names; all connected screens if none
+        screens: Vec<String>,
+    },
+    /// Stop restoring settings for a screen
+    Forget { screen: String },
+}
+
+async fn cmd_screen_settings(paths: &Paths, command: ScreenSettingsCommand) -> Result<()> {
+    use winhome::screen_control::{self, RestoreOutcome};
+
+    let conn = Connection::session().await?;
+    let session = Session::connect(&conn).await?;
+    let screens = session.screens_without_indices().await?;
+    let mut cfg = Config::load_or_default(&paths.config)?;
+    let cache = Cache::load_or_default(&paths.cache);
+    let map = resolve_screens(&cfg, &screens, &cache);
+    let ddc = if screens.iter().any(|s| !s.builtin) && screen_control::ddcutil_available() {
+        tokio::task::spawn_blocking(screen_control::detect_ddc_displays).await??
+    } else {
+        Vec::new()
+    };
+    let connected = |name: &str| -> Result<&Screen> {
+        let index = map.get(name).with_context(|| {
+            let known = cfg.screens.contains_key(name);
+            if known {
+                format!("screen {name:?} is not connected")
+            } else {
+                format!("no screen called {name:?} in the config (see `winhome screens`)")
+            }
+        })?;
+        Ok(&screens[*index])
+    };
+    let names_or_all = |names: Vec<String>| -> Vec<String> {
+        if names.is_empty() {
+            map.keys().cloned().collect()
+        } else {
+            names
+        }
+    };
+
+    match command {
+        ScreenSettingsCommand::Show => {
+            println!("{:<10} {:<10} {:<22} {:<22}", "NAME", "CONNECTOR", "NOW", "ON PLUG-IN");
+            for screen in &screens {
+                let name = map
+                    .iter()
+                    .find(|(_, &i)| screens[i].id == screen.id)
+                    .map(|(n, _)| n.clone());
+                let now = match screen_control::control_for(screen, &ddc) {
+                    None => "no DDC/CI".to_string(),
+                    Some(control) => match screen_control::read(&session, &control).await {
+                        Ok(current) => screen_control::describe(&current.settings),
+                        Err(e) => format!("error: {e:#}"),
+                    },
+                };
+                let saved = name
+                    .as_ref()
+                    .and_then(|n| cfg.screen_settings.get(n))
+                    .map(screen_control::describe)
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "{:<10} {:<10} {:<22} {:<22}",
+                    name.as_deref().unwrap_or("-"),
+                    screen.connector,
+                    now,
+                    saved
+                );
+            }
+        }
+        ScreenSettingsCommand::Save { screens: names } => {
+            for name in names_or_all(names) {
+                let screen = connected(&name)?;
+                let control = screen_control::control_for(screen, &ddc)
+                    .with_context(|| format!("{name} does not answer DDC/CI"))?;
+                let current = screen_control::read(&session, &control).await?;
+                println!("{name}: {}", screen_control::describe(&current.settings));
+                cfg.screen_settings.insert(name, current.settings);
+            }
+            cfg.save(&paths.config)?;
+        }
+        ScreenSettingsCommand::Set {
+            screen: name,
+            brightness,
+            contrast,
+        } => {
+            if brightness.is_none() && contrast.is_none() {
+                anyhow::bail!("give --brightness and/or --contrast");
+            }
+            if !cfg.screens.contains_key(&name) {
+                anyhow::bail!("no screen called {name:?} in the config (see `winhome screens`)");
+            }
+            let entry = cfg.screen_settings.entry(name.clone()).or_default();
+            if brightness.is_some() {
+                entry.brightness = brightness;
+            }
+            if contrast.is_some() {
+                entry.contrast = contrast;
+            }
+            let wanted = *entry;
+            cfg.save(&paths.config)?;
+            println!("{name}: {} on plug-in", screen_control::describe(&wanted));
+            if let Ok(screen) = connected(&name) {
+                if let Some(control) = screen_control::control_for(screen, &ddc) {
+                    screen_control::write(&session, &control, &wanted).await?;
+                    println!("{name}: set now");
+                }
+            }
+        }
+        ScreenSettingsCommand::Apply { screens: names } => {
+            let ids: Vec<String> = names_or_all(names)
+                .iter()
+                .map(|n| connected(n).map(|s| s.id.clone()))
+                .collect::<Result<_>>()?;
+            let outcomes = screen_control::restore(&session, &cfg, &screens, &map, &ids).await;
+            if outcomes.is_empty() {
+                println!("no saved screen settings for the connected screens");
+            }
+            for (_, outcome) in outcomes {
+                match outcome {
+                    RestoreOutcome::Done(line) => println!("{line}"),
+                    RestoreOutcome::NotReady(line) | RestoreOutcome::Failed(line) => {
+                        eprintln!("{line}")
+                    }
+                }
+            }
+        }
+        ScreenSettingsCommand::Forget { screen: name } => {
+            if cfg.screen_settings.shift_remove(&name).is_some() {
+                cfg.save(&paths.config)?;
+                println!("{name}: no longer restored");
+            } else {
+                println!("{name}: had no saved settings");
+            }
+        }
+    }
     Ok(())
 }
