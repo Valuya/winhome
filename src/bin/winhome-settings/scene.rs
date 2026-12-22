@@ -1,9 +1,10 @@
 //! Staging for screenshots and visual checks: `WINHOME_SETTINGS_SCENE` lists
 //! steps to run once the window is up, e.g.
-//! `page:apps,expand:0,shortcut:0`, `screen:left` or `add`. Unset, nothing
+//! `page:apps,expand:0,shortcut:0`, `screen:left`, `add`, `png:/tmp/shot.png` or `quit`. Unset, nothing
 //! happens.
 
 use gtk::glib;
+use gtk::prelude::*;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -41,6 +42,31 @@ fn run_steps_after(parts: Rc<WindowParts>, steps: Vec<String>, delay: Duration) 
             run_step(&parts, step);
         }
     });
+}
+
+/// Render the window as it is now into a PNG file.
+fn save_png(window: &impl IsA<gtk::Widget>, path: &str) {
+    let window = window.upcast_ref::<gtk::Widget>();
+    // A window cannot paint itself into a paintable; its content can.
+    let Some(widget) = window.first_child() else {
+        return;
+    };
+    let widget = &widget;
+    let (width, height) = (widget.width(), widget.height());
+    let paintable = gtk::WidgetPaintable::new(Some(widget));
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
+    let Some(node) = snapshot.to_node() else {
+        eprintln!("winhome-settings: nothing to render");
+        return;
+    };
+    let Some(native) = widget.native() else {
+        return;
+    };
+    let texture = native.renderer().expect("a realized window has a renderer").render_texture(node, None);
+    if let Err(error) = texture.save_to_png(path) {
+        eprintln!("winhome-settings: saving {path}: {error}");
+    }
 }
 
 fn rule_index(argument: &str) -> Option<usize> {
@@ -101,6 +127,13 @@ fn run_step(parts: &Rc<WindowParts>, step: &str) {
         "add" => parts.add_popover.popup(),
         "dark" => adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark),
         "toast" => parts.store.toast(argument),
+        "png" => save_png(&parts.window, argument),
+        "quit" => parts.window.close(),
+        "size" => {
+            if let Some((width, height)) = argument.split_once('x') {
+                parts.window.set_default_size(width.parse().unwrap_or(-1), height.parse().unwrap_or(-1));
+            }
+        }
         "" => {}
         unknown => eprintln!("winhome-settings: unknown scene step “{unknown}”"),
     }

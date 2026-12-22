@@ -144,6 +144,7 @@ pub fn watch_monitors(sender: async_channel::Sender<()>) {
             if let Ok(session) = session().await {
                 if let Ok(mut changes) = session.display.receive_monitors_changed().await {
                     while changes.next().await.is_some() {
+                        winhome::screen_control::forget_detected();
                         if sender.send(()).await.is_err() {
                             return;
                         }
@@ -156,4 +157,29 @@ pub fn watch_monitors(sender: async_channel::Sender<()>) {
             tokio::time::sleep(RECONNECT_DELAY).await;
         }
     });
+}
+
+/// What the connected screen behind `name` is set to now.
+pub async fn read_screen_settings(
+    config: Config,
+    cache_path: PathBuf,
+    name: String,
+) -> Result<winhome::screen_control::CurrentSettings> {
+    let session = session().await?;
+    let cache = Cache::load_or_default(&cache_path);
+    let control = winhome::screen_control::control_for_name(&session, &config, &cache, &name).await?;
+    winhome::screen_control::read(&session, &control).await
+}
+
+/// Set the connected screen behind `name` right away.
+pub async fn write_screen_settings(
+    config: Config,
+    cache_path: PathBuf,
+    name: String,
+    settings: winhome::config::ScreenSettings,
+) -> Result<()> {
+    let session = session().await?;
+    let cache = Cache::load_or_default(&cache_path);
+    let control = winhome::screen_control::control_for_name(&session, &config, &cache, &name).await?;
+    winhome::screen_control::write(&session, &control, &settings).await
 }

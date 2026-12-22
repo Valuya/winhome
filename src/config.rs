@@ -340,6 +340,9 @@ pub struct Config {
     /// screen name -> alias(es) identifying the physical screen.
     #[serde(default)]
     pub screens: IndexMap<String, Aliases>,
+    /// screen name -> brightness and contrast to set when it is plugged in.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub screen_settings: IndexMap<String, ScreenSettings>,
     /// Ordered rules; the most specific match wins, ties go to the first.
     #[serde(default)]
     pub windows: Vec<WindowRule>,
@@ -356,6 +359,7 @@ impl Default for Config {
                 "winhome config — see https://github.com/Valuya/winhome".into(),
             )),
             screens: IndexMap::new(),
+            screen_settings: IndexMap::new(),
             windows: Vec::new(),
             options: Options::default(),
             extra: Map::new(),
@@ -457,5 +461,21 @@ fn base_dir(env: &str, fallback: &str) -> PathBuf {
             let home = std::env::var_os("HOME").unwrap_or_default();
             PathBuf::from(home).join(fallback)
         }
+    }
+}
+
+/// What a screen should be set to when it shows up, in percent of its range.
+/// A field left out is left alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<u8>,
+}
+
+impl ScreenSettings {
+    pub fn is_empty(&self) -> bool {
+        self.brightness.is_none() && self.contrast.is_none()
     }
 }

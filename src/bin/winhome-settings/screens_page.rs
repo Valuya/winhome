@@ -117,6 +117,9 @@ pub fn rename_screen(config: &mut Config, old_name: &str, new_name: &str) {
     if config.options.default_screen.as_deref() == Some(old_name) {
         config.options.default_screen = Some(new_name.to_string());
     }
+    if let Some(settings) = config.screen_settings.shift_remove(old_name) {
+        config.screen_settings.insert(new_name.to_string(), settings);
+    }
 }
 
 impl ScreensPage {
@@ -352,6 +355,7 @@ impl ScreensPage {
             row.add_row(&self.alias_row(name, position, alias, screens));
         }
         row.add_row(&self.add_alias_row(name, screens));
+        crate::screen_settings_rows::add_rows(&self.store, &row, name, connected);
 
         let delete_row = adw::ButtonRow::builder()
             .title("_Delete Name")
@@ -543,8 +547,11 @@ impl ScreensPage {
         let store = Rc::clone(&self.store);
         let name = name.to_string();
         glib::idle_add_local_once(move || {
-            let removed = store.edit_structure(|config| config.screens.shift_remove_full(&name));
-            let Some((position, removed_name, aliases)) = removed else {
+            let removed = store.edit_structure(|config| {
+                let settings = config.screen_settings.shift_remove(&name);
+                config.screens.shift_remove_full(&name).map(|found| (found, settings))
+            });
+            let Some(((position, removed_name, aliases), settings)) = removed else {
                 return;
             };
             let toast = adw::Toast::builder()
@@ -557,6 +564,9 @@ impl ScreensPage {
                 undo_store.edit_structure(|config| {
                     let position = position.min(config.screens.len());
                     config.screens.shift_insert(position, name, aliases);
+                    if let Some(settings) = settings {
+                        config.screen_settings.insert(removed_name.clone(), settings);
+                    }
                 });
             });
             store.show_toast(toast);
