@@ -303,33 +303,28 @@ fn ddc_set(bus: u32, code: u8, value: i32) -> Result<()> {
     Ok(())
 }
 
-/// `ddcutil detect` takes a second or two; remember its answer for as long
-/// as the same screens stay connected.
-static DETECTED: std::sync::Mutex<Option<(String, Vec<DdcDisplay>)>> = std::sync::Mutex::new(None);
+/// `ddcutil detect` takes a second or two; remember its answer until the
+/// screens change (see `forget_detected`).
+static DETECTED: std::sync::Mutex<Vec<DdcDisplay>> = std::sync::Mutex::new(Vec::new());
 
-fn layout_key(screens: &[Screen]) -> String {
-    let mut parts: Vec<String> = screens
-        .iter()
-        .map(|s| format!("{}={}", s.connector, s.id))
-        .collect();
-    parts.sort();
-    parts.join(";")
+/// Drop the remembered detection: a screen that was unplugged and plugged
+/// back in can come back on another bus.
+pub fn forget_detected() {
+    DETECTED.lock().unwrap().clear();
 }
 
-/// The DDC displays for these screens, detected once per layout.
-pub async fn ddc_displays_for(screens: &[Screen]) -> Result<Vec<DdcDisplay>> {
-    if screens.iter().all(|s| s.builtin) {
-        return Ok(Vec::new());
-    }
-    let key = layout_key(screens);
-    if let Some((cached_key, found)) = DETECTED.lock().unwrap().as_ref() {
-        if *cached_key == key {
-            return Ok(found.clone());
-        }
+/// How to reach one screen, detecting DDC displays only when needed: never
+/// for the built-in panel, and again whenever the remembered answer lacks
+/// this screen, which may have been still waking up back then.
+async fn control_for_screen(screen: &Screen) -> Result<Option<Control>> {
+    let remembered = DETECTED.lock().unwrap().clone();
+    if let Some(control) = control_for(screen, &remembered) {
+        return Ok(Some(control));
     }
     let found = tokio::task::spawn_blocking(detect_ddc_displays).await??;
-    *DETECTED.lock().unwrap() = Some((key, found.clone()));
-    Ok(found)
+    let control = control_for(screen, &found);
+    *DETECTED.lock().unwrap() = found;
+    Ok(control)
 }
 
 /// How to reach the connected screen that `name` stands for.
@@ -345,8 +340,8 @@ pub async fn control_for_name(
         .get(name)
         .map(|&i| &screens[i])
         .with_context(|| format!("{name} is not connected"))?;
-    let ddc = ddc_displays_for(&screens).await?;
-    control_for(screen, &ddc)
+    control_for_screen(screen)
+        .await?
         .with_context(|| format!("{name} does not answer DDC/CI (brightness over the cable)"))
 }
 
@@ -381,31 +376,29 @@ pub async fn restore(
         return Vec::new();
     }
 
+    // A detection failure only concerns external screens: the laptop panel
+    // must still get its settings.
     let needs_ddc = wanted.iter().any(|(_, screen, _)| !screen.builtin);
-    let ddc = if needs_ddc {
+    let (ddc, detection_error) = if needs_ddc {
         match tokio::task::spawn_blocking(detect_ddc_displays).await {
-            Ok(Ok(found)) => found,
-            Ok(Err(e)) => {
-                return wanted
-                    .iter()
-                    .map(|(_, screen, _)| (screen.id.clone(), RestoreOutcome::Failed(format!("{e:#}"))))
-                    .collect();
-            }
-            Err(e) => {
-                return wanted
-                    .iter()
-                    .map(|(_, screen, _)| (screen.id.clone(), RestoreOutcome::Failed(e.to_string())))
-                    .collect();
-            }
+            Ok(Ok(found)) => (found, None),
+            Ok(Err(e)) => (Vec::new(), Some(format!("{e:#}"))),
+            Err(e) => (Vec::new(), Some(e.to_string())),
         }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     let mut outcomes = Vec::new();
     for (name, screen, settings) in wanted {
         let outcome = match control_for(screen, &ddc) {
-            None => RestoreOutcome::NotReady(format!("{name}: no DDC/CI answer from {} yet", screen.connector)),
+            None => match &detection_error {
+                Some(e) => RestoreOutcome::Failed(format!("{name}: {e}")),
+                None => RestoreOutcome::NotReady(format!(
+                    "{name}: no DDC/CI answer from {} yet",
+                    screen.connector
+                )),
+            },
             Some(control) => match write(session, &control, settings).await {
                 Ok(()) => RestoreOutcome::Done(format!("{name}: {}", describe(settings))),
                 Err(e) => RestoreOutcome::Failed(format!("{name}: {e:#}")),

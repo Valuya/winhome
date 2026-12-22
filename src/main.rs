@@ -565,7 +565,13 @@ async fn cmd_screen_settings(paths: &Paths, command: ScreenSettingsCommand) -> R
     let cache = Cache::load_or_default(&paths.cache);
     let map = resolve_screens(&cfg, &screens, &cache);
     let ddc = if screens.iter().any(|s| !s.builtin) && screen_control::ddcutil_available() {
-        tokio::task::spawn_blocking(screen_control::detect_ddc_displays).await??
+        // Not fatal: the laptop panel does not need DDC/CI.
+        tokio::task::spawn_blocking(screen_control::detect_ddc_displays)
+            .await?
+            .unwrap_or_else(|e| {
+                eprintln!("{e:#}");
+                Vec::new()
+            })
     } else {
         Vec::new()
     };

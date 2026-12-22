@@ -144,6 +144,7 @@ pub fn watch_monitors(sender: async_channel::Sender<()>) {
             if let Ok(session) = session().await {
                 if let Ok(mut changes) = session.display.receive_monitors_changed().await {
                     while changes.next().await.is_some() {
+                        winhome::screen_control::forget_detected();
                         if sender.send(()).await.is_err() {
                             return;
                         }
